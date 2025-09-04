@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>3D Futuristic Timer</title>
+  <style>
+    html,body { height:100%; margin:0; background:#070611; font-family: Inter, system-ui, -apple-system, 'Orbitron', sans-serif; }
+    #ui {
+      position: absolute; left:50%; transform:translateX(-50%); bottom:18px; z-index:12;
+      display:flex; gap:10px; align-items:center; pointer-events:auto;
+    }
+    .btn {
+      background: linear-gradient(135deg,#7c5cff,#80A723);
+      border:0; padding:10px 14px; border-radius:10px; color:#fff; font-weight:700; cursor:pointer;
+      box-shadow:0 8px 32px rgba(0,0,0,0.6), 0 0 18px rgba(255,215,0,0.08);
+    }
+    .small-input { padding:8px 10px; border-radius:10px; border:0; font-weight:700; width:96px; text-align:center; }
+    #notice { position:absolute; top:14px; left:14px; color:#c9d4ff; font-size:13px; opacity:.9; }
+    /* fallback text when WebGL unavailable */
+    #fallback { position:absolute; inset:0; display:grid; place-items:center; color:#fff; font-size:20px; background:linear-gradient(180deg, rgba(0,0,0,.5), transparent); display:none; z-index:20; }
+    canvas { display:block; }
+  </style>
+</head>
+<body>
+  <div id="notice">3D Timer — purple / green / gold. Rotation = optional.</div>
+  <div id="fallback">WebGL not available — try a modern browser or device.</div>
+
+  <div id="ui">
+    <input id="durationInput" class="small-input" value="05:00" title="MM:SS or H:MM:SS" />
+    <button class="btn" id="startBtn">Start</button>
+    <button class="btn" id="resetBtn">Reset</button>
+    <button class="btn" id="fsBtn">Fullscreen</button>
+    <button class="btn" id="rotBtn">Rotation: On</button>
+  </div>
+
+  <!-- three.js (UMD) + helpers (UMD paths) -->
+  <script src="https://cdn.jsdelivr.net/npm/three@0.154.0/build/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.154.0/examples/js/loaders/FontLoader.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.154.0/examples/js/geometries/TextGeometry.js"></script>
+
+  <script>
+  (function () {
+    // ---------- Settings ----------
+    const FONT_URL = 'https://cdn.jsdelivr.net/npm/three@0.154.0/examples/fonts/helvetiker_bold.typeface.json';
+    let enableRotation = true;    // toggleable
+    const rotationSpeed = 0.002;  // subtle
+
+    // ---------- Basic three setup ----------
+    let scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x06060a, 0.0025);
+
+    let camera = new THREE.PerspectiveCamera(40, innerWidth/innerHeight, 0.1, 1000);
+    camera.position.set(0, 6, 36);
+
+    let renderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+    } catch (err) {
+      document.getElementById('fallback').style.display = 'grid';
+      return;
+    }
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setClearColor(0x05050a, 1);
+    document.body.appendChild(renderer.domElement);
+
+    // Lights
+    const ambient = new THREE.AmbientLight(0xffffff, 0.35);
+    scene.add(ambient);
+
+    const goldLight = new THREE.PointLight(0xffd27a, 1.6, 160, 2);
+    goldLight.position.set(24, 18, 18);
+    scene.add(goldLight);
+
+    const cyanLight = new THREE.PointLight(0x00d1ff, 0.7, 140, 2);
+    cyanLight.position.set(-24, -8, 34);
+    scene.add(cyanLight);
+
+    // subtle ground/reflective plane for depth
+    const ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(200, 200),
+      new THREE.MeshStandardMaterial({ color:0x07040b, roughness:1, metalness:0 })
+    );
+    ground.rotation.x = -Math.PI/2;
+    ground.position.y = -18;
+    scene.add(ground);
+
+    // container for timer meshes
+    const timerGroup = new THREE.Group();
+    scene.add(timerGroup);
+
+    // ---------- Font (load once) ----------
+    let font = null;
+    const loader = new THREE.FontLoader();
+    loader.load(FONT_URL, f => {
+      font = f;
+      // create initial text once font is available
+      updateDisplay(formatTime(defaultDuration));
+    }, undefined, err => {
+      console.error('Font load failed', err);
+    });
+
+    // ---------- Materials ----------
+    function makeMaterials() {
+      const mainMat = new THREE.MeshStandardMaterial({
+        color: 0x7c5cff,        // purple core
+        emissive: 0x80A723,     // green emissive glow
+        metalness: 0.7,
+        roughness: 0.28
+      });
+
+      const glowMat = new THREE.MeshBasicMaterial({
+        color: 0xffd166,        // gold-ish glow
+        transparent: true,
+        opacity: 0.08,
+        blending: THREE.AdditiveBlending
+      });
+
+      return { mainMat, glowMat };
+    }
+
+    // ---------- Text creation & update ----------
+    function clearTimerGroup() {
+      while (timerGroup.children.length) {
+        const c = timerGroup.children[0];
+        if (c.geometry) c.geometry.dispose();
+        if (c.material) {
+          if (Array.isArray(c.material)) c.material.forEach(m=>m.dispose());
+          else c.material.dispose();
+        }
+        timerGroup.remove(c);
+      }
+    }
+
+    function createTextMesh(displayText) {
+      if (!font) return; // wait until font loaded
+      clearTimerGroup();
+      const opts = {
+        font: font,
+        size: 6.5,            // visual scale (tweak if too big)
+        height: 1.8,
+        curveSegments: 8,
+        bevelEnabled: true,
+        bevelThickness: 0.35,
+        bevelSize: 0.22,
+        bevelSegments: 4
+      };
+      const geom = new THREE.TextGeometry(displayText, opts);
+      geom.computeBoundingBox();
+      geom.center();
+
+      // main mesh
+      const { mainMat, glowMat } = makeMaterials();
+      const mainMesh = new THREE.Mesh(geom, mainMat);
+      mainMesh.renderOrder = 1;
+
+      // glow shell (slightly larger clone)
+      const shellGeom = geom.clone();
+      const shell = new THREE.Mesh(shellGeom, glowMat);
+      shell.scale.set(1.03, 1.03, 1.03);
+      shell.renderOrder = 0;
+
+      // small accent: tiny emissive rim using duplicate scaled negatively to create inner highlight
+      timerGroup.add(shell);
+      timerGroup.add(mainMesh);
+
+      // vertical/horizontal placement
+      timerGroup.position.set(0, 2, 0);
+    }
+
+    function updateDisplay(displayText) {
+      // create or update the text mesh (font loaded once)
+      createTextMesh(displayText);
+    }
+
+    // ---------- Timer logic ----------
+    // default duration can be changed
+    function parseInputToSeconds(s) {
+      // accepts MM:SS or H:MM:SS or raw seconds
+      s = String(s).trim();
+      if (!s) return 0;
+      if (/^\d+$/.test(s)) return parseInt(s,10);
+      const parts = s.split(':').map(p => parseInt(p,10) || 0);
+      if (parts.length === 3) return parts[0]*3600 + parts[1]*60 + parts[2];
+      if (parts.length === 2) return parts[0]*60 + parts[1];
+      return 0;
+    }
+
+    function formatTime(sec) {
+      sec = Math.max(0, Math.floor(sec));
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = sec % 60;
+      if (h > 0) return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+      return `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+    }
+
+    // default start 5 minutes (feel free to change)
+    const defaultDuration = 5 * 60;
+    let duration = defaultDuration;
+    let remaining = duration;
+    let running = false;
+    let intervalId = null;
+
+    function tick() {
+      if (remaining > 0) {
+        remaining--;
+        updateDisplay(formatTime(remaining));
+      } else {
+        stopTimer();
+        // optional: play beep or flash
+      }
+    }
+
+    function startTimer() {
+      if (running) return;
+      running = true;
+      intervalId = setInterval(tick, 1000);
+    }
+
+    function stopTimer() {
+      running = false;
+      if (intervalId) { clearInterval(intervalId); intervalId = null; }
+    }
+
+    function resetTimer() {
+      stopTimer();
+      remaining = duration;
+      updateDisplay(formatTime(remaining));
+    }
+
+    // UI wiring
+    const startBtn = document.getElementById('startBtn');
+    const resetBtn = document.getElementById('resetBtn');
+    const fsBtn = document.getElementById('fsBtn');
+    const rotBtn = document.getElementById('rotBtn');
+    const durationInput = document.getElementById('durationInput');
+
+    startBtn.addEventListener('click', () => {
+      // parse input (only when starting) so users can type a time
+      const val = durationInput.value || '';
+      const sec = parseInputToSeconds(val);
+      if (sec > 0) {
+        duration = sec;
+        remaining = sec;
+      }
+      startTimer();
+    });
+
+    resetBtn.addEventListener('click', () => { resetTimer(); });
+
+    fsBtn.addEventListener('click', () => {
+      if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(()=>{});
+      else document.exitFullscreen().catch(()=>{});
+    });
+
+    rotBtn.addEventListener('click', () => {
+      enableRotation = !enableRotation;
+      rotBtn.textContent = 'Rotation: ' + (enableRotation ? 'On' : 'Off');
+    });
+
+    // update input placeholder to current duration
+    durationInput.addEventListener('change', () => {
+      const sec = parseInputToSeconds(durationInput.value || '');
+      if (sec > 0) {
+        duration = sec;
+        remaining = sec;
+        updateDisplay(formatTime(remaining));
+      }
+    });
+
+    // ---------- subtle camera motion & render loop ----------
+    let time = 0;
+    function animate() {
+      requestAnimationFrame(animate);
+      time += 0.5 * renderer.getDelta ? renderer.getDelta() : 0.016;
+
+      // gentle camera bob for life (very subtle)
+      camera.position.x = Math.sin(time * 0.12) * 0.8;
+      camera.position.y = 6 + Math.sin(time * 0.06) * 0.25;
+      camera.lookAt(0, 2, 0);
+
+      if (enableRotation && timerGroup) {
+        timerGroup.rotation.y += rotationSpeed;
+        // small easing when stopped so movement isn't abrupt
+      }
+
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    // ---------- resize ----------
+    window.addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+
+    // ---------- initial UI text ---------- 
+    // if font not yet loaded, updateDisplay will be called by loader callback
+    if (font) updateDisplay(formatTime(remaining));
+    else durationInput.value = formatTime(defaultDuration);
+
+    // safety: if something fails, show fallback
+    window.addEventListener('error', (e) => {
+      console.error('Runtime error', e);
+    });
+  })();
+  </script>
+</body>
+</html>
